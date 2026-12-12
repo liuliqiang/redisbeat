@@ -7,8 +7,7 @@ in shape but exercise real Redis to make sure the serialized schedule has the
 score / ``last_run_at`` shape each policy promises.
 """
 import time
-from datetime import datetime, timedelta
-from time import mktime
+from datetime import timedelta
 import unittest
 
 import jsonpickle
@@ -27,18 +26,6 @@ from redisbeat.constants import (
 redis_key = "celery:beat:order_tasks"
 min_redis_score = 0
 max_redis_score = 10000000000
-
-
-def _scheduler_now_epoch():
-    """Mirror ``RedisScheduler._when``'s clock anchor.
-
-    The scheduler stores scores via ``mktime(schedule.now().timetuple())``,
-    where ``schedule.now()`` is the (UTC) ``app.now()`` from Celery. Feeding a
-    UTC ``timetuple`` to ``mktime`` (which interprets it as local time) yields
-    a value offset from ``time.time()`` by the system TZ; the tests only care
-    about the relative position of the score, so we reproduce the same anchor.
-    """
-    return mktime(datetime.utcnow().timetuple())
 
 
 class TestSchedulerInitPolicy(unittest.TestCase):
@@ -107,7 +94,7 @@ class TestSchedulerInitPolicy(unittest.TestCase):
 
         time.sleep(2.2)
 
-        before_reinit = _scheduler_now_epoch()
+        before_reinit = int(time.time())
         RedisScheduler(app=app)  # reinit
         entry, score = self._only_entry()
 
@@ -123,7 +110,7 @@ class TestSchedulerInitPolicy(unittest.TestCase):
         RedisScheduler(app=app)
         time.sleep(2.2)
 
-        before_reinit = _scheduler_now_epoch()
+        before_reinit = int(time.time())
         RedisScheduler(app=app)  # reinit
         _entry, score = self._only_entry()
 
@@ -141,7 +128,7 @@ class TestSchedulerInitPolicy(unittest.TestCase):
 
         time.sleep(2.2)
 
-        before_reinit = _scheduler_now_epoch()
+        before_reinit = int(time.time())
         RedisScheduler(app=app)  # reinit
         entry, score = self._only_entry()
 

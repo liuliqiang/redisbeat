@@ -14,7 +14,7 @@
 
 import sys
 import jsonpickle
-from time import mktime
+from calendar import timegm
 import traceback
 
 from celery.beat import Scheduler
@@ -125,7 +125,7 @@ class RedisScheduler(Scheduler):
         self.rdb.delete(self.key)
 
     def _when(self, entry, next_run_time):
-        return mktime(entry.schedule.now().timetuple()) + (self.adjust(next_run_time) or 0)
+        return timegm(entry.schedule.now().utctimetuple()) + (self.adjust(next_run_time) or 0)
 
     def setup_schedule(self):
         debug("setup schedule, skip_init: %s", self.skip_init)
@@ -253,7 +253,7 @@ class RedisScheduler(Scheduler):
     def tick(self):
         tasks = self.rdb.zrangebyscore(
             self.key, 0,
-            self.adjust(mktime(self.app.now().timetuple()), drift=0.010),
+            self.adjust(timegm(self.app.now().utctimetuple()), drift=0.010),
             withscores=True,
         ) or []
 
