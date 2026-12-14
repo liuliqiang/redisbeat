@@ -15,6 +15,7 @@
 import sys
 import jsonpickle
 from calendar import timegm
+from time import mktime
 import traceback
 
 from celery.beat import Scheduler
@@ -124,8 +125,15 @@ class RedisScheduler(Scheduler):
         linfo("remove db now")
         self.rdb.delete(self.key)
 
+    @staticmethod
+    def _unix_seconds(value):
+        # Naive schedule clocks are local wall time, as with mktime before.
+        if value.utcoffset() is None:
+            return mktime(value.timetuple())
+        return timegm(value.utctimetuple())
+
     def _when(self, entry, next_run_time):
-        return timegm(entry.schedule.now().utctimetuple()) + (self.adjust(next_run_time) or 0)
+        return self._unix_seconds(entry.schedule.now()) + (self.adjust(next_run_time) or 0)
 
     def setup_schedule(self):
         debug("setup schedule, skip_init: %s", self.skip_init)
@@ -253,7 +261,7 @@ class RedisScheduler(Scheduler):
     def tick(self):
         tasks = self.rdb.zrangebyscore(
             self.key, 0,
-            self.adjust(timegm(self.app.now().utctimetuple()), drift=0.010),
+            self.adjust(self._unix_seconds(self.app.now()), drift=0.010),
             withscores=True,
         ) or []
 

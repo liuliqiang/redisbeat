@@ -16,9 +16,9 @@ And you can add scheduler task dynamically when you need to add scheduled task.
 # Upgrade notes — READ BEFORE UPGRADING
 
 **Schedule scores and time zones.** Redis scores now use Unix time, independent of
-the beat host's time zone. Stop older beat instances before upgrading writers
-that share a schedule key. Normal startup recalculates scores for both static
-and dynamic entries using the configured initialization policy. If you use
+the beat host's time zone. Stop older beat instances and processes using older versions of
+`RedisScheduler.add()` before upgrading writers that share a schedule key. Normal startup recalculates scores for both static
+and dynamic entries using the configured initialization policy. If a beat process uses
 `skip_init=True`, run normal initialization once before resuming that mode
 so entries scored using the old host clock are refreshed.
 
