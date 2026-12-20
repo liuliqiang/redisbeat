@@ -1,0 +1,41 @@
+# Runs the unit tests in a container, against a throwaway Redis.
+#
+# From the repository root:
+#
+#   docker compose -f t/docker-compose.yml build test
+#   docker compose -f t/docker-compose.yml run --rm test
+#   docker compose -f t/docker-compose.yml down -v
+#
+# Pick the Python version with PYTHON_VERSION (default 3.11), e.g.
+#   PYTHON_VERSION=3.8 docker compose -f t/docker-compose.yml build test
+# Extra pytest arguments go after `test`, e.g. `run --rm test pytest -k cluster t`.
+
+name: redisbeat-test
+
+services:
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  test:
+    build:
+      context: ..
+      dockerfile: t/Dockerfile
+      args:
+        PYTHON_VERSION: ${PYTHON_VERSION:-3.11}
+    image: redisbeat-test:py${PYTHON_VERSION:-3.11}
+    environment:
+      REDIS_URL: redis://redis:6379
+      # The source is mounted read-only; don't try to write .pyc files.
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ..:/src:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: ["python", "-m", "pytest", "-p", "no:cacheprovider", "t"]
