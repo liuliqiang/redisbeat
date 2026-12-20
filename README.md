@@ -258,3 +258,29 @@ CELERY_REDIS_SCHEDULER_LOCK_TTL = 30
 This is an experimental feature, to use `redisbeat` in production env, set `CELERY_REDIS_MULTI_NODE_MODE = False`, `redisbeat` will not use this feature.
 
 
+
+# Running tests
+
+Everything runs in Docker, so you only need Docker with the compose plugin.
+CI (`.github/workflows/test.yml`) runs these same commands.
+
+Unit tests, in a container next to a throwaway Redis (`PYTHON_VERSION` defaults to 3.11):
+
+```
+# PYTHON_VERSION=3.11 docker compose -f t/docker-compose.yml build test
+# PYTHON_VERSION=3.11 docker compose -f t/docker-compose.yml run --rm test
+# docker compose -f t/docker-compose.yml down -v
+```
+
+To run them against a Redis you already have instead, set `REDIS_URL` (default `redis://localhost:6379`) and run `python -m pytest t`. The tests delete the `celery:beat:order_tasks` key, so don't point them at a Redis you care about.
+
+End-to-end tests start one of the `example/` demos and check that the static task runs, that `add_task.py` and `rem_task.py` add and remove a task, and that worker and beat never restart:
+
+```
+# t/e2e.sh example/celery3 --static-task
+# t/e2e.sh example/celery4 --static-task
+# t/e2e.sh example/celery5
+# t/e2e.sh example/cluster --static-task
+```
+
+`--static-task` also waits for the task from `CELERYBEAT_SCHEDULE`; leave it out for demos that don't define one. Each run tears its stack down on exit.
