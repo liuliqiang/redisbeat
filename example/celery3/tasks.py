@@ -16,6 +16,12 @@ app = Celery('tasks', backend=redis_url, broker=redis_url)
 # celery 3 only understands the uppercase setting namespace.
 app.conf.update(
     CELERY_REDIS_SCHEDULER_URL=redis_url,
+    # celery 3.1 defaults to pickle, and a worker running as root (as in this
+    # container) refuses to start while pickle is accepted. Use json, which is
+    # celery 4+'s default anyway.
+    CELERY_ACCEPT_CONTENT=['json'],
+    CELERY_TASK_SERIALIZER='json',
+    CELERY_RESULT_SERIALIZER='json',
     CELERYBEAT_SCHEDULE={
         'every-3-seconds': {
             'task': 'tasks.add',
