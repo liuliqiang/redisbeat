@@ -58,6 +58,19 @@ default_transport_options = {
 }
 default_broker_key = "celery:beat:order_tasks"
 
+# Swap a schedule entry for its rescheduled version in one atomic step.
+# KEYS[1]: schedule key; ARGV: old member, new score, new member.
+# Returns 1 if the old member was still there and got replaced. Returns 0
+# if it was gone (remove() deleted it in the meantime); then nothing is
+# added, so a removed task can't be written back.
+REPLACE_ENTRY_SCRIPT = """
+if redis.call('ZREM', KEYS[1], ARGV[1]) == 1 then
+    redis.call('ZADD', KEYS[1], ARGV[2], ARGV[3])
+    return 1
+end
+return 0
+"""
+
 
 class EncodeException(Exception):
     pass
@@ -81,6 +94,10 @@ class Codec(object):
 
 
 class RedisScheduler(Scheduler):
+    # How many times remove() reads the schedule again when tick() rewrites
+    # the entry it is about to delete.
+    remove_retries = 5
+
     def __init__(self, *args, **kwargs):
         app = kwargs['app']
         self.skip_init = kwargs.get('skip_init', False)
@@ -126,6 +143,15 @@ class RedisScheduler(Scheduler):
         # / kombu 3.0 need redis-py < 3, so we can't rely on either signature.
         return self.rdb.execute_command('ZADD', self.key, score, member)
 
+    def _replace(self, old_member, new_member, score):
+        """Atomically replace ``old_member`` with ``new_member`` at ``score``.
+
+        Returns False, and adds nothing, if ``old_member`` is no longer in
+        the schedule because :meth:`remove` deleted it concurrently.
+        """
+        return bool(self.rdb.eval(REPLACE_ENTRY_SCRIPT, 1, self.key,
+                                  old_member, score, new_member))
+
     def _remove_db(self):
         linfo("remove db now")
         self.rdb.delete(self.key)
@@ -153,8 +179,9 @@ class RedisScheduler(Scheduler):
             next_run_interval, new_task = self._calculate_next_run_time_with_init_policy(decode_task)
             next_run_time = self._when(new_task, next_run_interval)
 
-            self.rdb.zrem(self.key, entry)
-            self._zadd(self.codec.encode(new_task), next_run_time)
+            if not self._replace(entry, self.codec.encode(new_task), next_run_time):
+                debug("task entry(%s) was removed during init, not re-adding",
+                      decode_task.name)
     
     def merge_inplace(self, tasks):
         """Reconcile in-memory schedule config with what's persisted in Redis.
@@ -235,14 +262,24 @@ class RedisScheduler(Scheduler):
         return True
 
     def remove(self, task_key):
-        tasks = self.rdb.zrange(self.key, 0, MAXINT) or []
-        for idx, task in enumerate(tasks):
-            entry = self.codec.decode(task)
-            if entry.name == task_key:
-                self.rdb.zremrangebyrank(self.key, idx, idx)
+        # Delete by member, not by rank: tick() keeps rescheduling entries,
+        # so a rank we read may point at another task by the time we delete.
+        # If tick() rewrote this very entry in between, ZREM removes nothing;
+        # then read the schedule again.
+        for _ in range(self.remove_retries):
+            blob = self._find_blob(task_key)
+            if blob is None:
+                return False
+            if self.rdb.zrem(self.key, blob):
                 return True
-        else:
-            return False
+        warning("could not remove task %s: its entry kept changing", task_key)
+        return False
+
+    def _find_blob(self, task_key):
+        for blob in self.rdb.zrange(self.key, 0, MAXINT) or []:
+            if self.codec.decode(blob).name == task_key:
+                return blob
+        return None
 
     def list(self):
         return [self.codec.decode(entry) for entry in self.rdb.zrange(self.key, 0, MAXINT)]
@@ -272,6 +309,14 @@ class RedisScheduler(Scheduler):
             next_times.append(next_run_time)
             if is_due:
                 next_entry = self.reserve(entry)
+                # Claim this run by swapping in the rescheduled entry
+                # atomically, before sending. If remove() deleted the entry
+                # since we read it, the swap does nothing: don't send the
+                # task and don't write it back.
+                if not self._replace(task, self.codec.encode(next_entry),
+                                     self._when(next_entry, next_run_time) or 0):
+                    debug("task entry %s was removed, not sending it", entry.name)
+                    continue
                 try:
                     linfo("add task entry: %s to publisher", entry.name)
                     result = self.apply_async(entry)
@@ -280,8 +325,6 @@ class RedisScheduler(Scheduler):
                           exc, traceback.format_stack(), exc_info=True)
                 else:
                     debug('%s sent. id->%s', entry.task, result)
-                self.rdb.zrem(self.key, task)
-                self._zadd(self.codec.encode(next_entry), self._when(next_entry, next_run_time) or 0)
 
         next_task = self.rdb.zrangebyscore(self.key, 0, MAXINT, withscores=True, num=1, start=0)
         if not next_task:
