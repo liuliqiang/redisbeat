@@ -1,0 +1,72 @@
+name: publish
+
+# Publishes redisbeat to PyPI when a version tag (vX.Y.Z) is pushed.
+#
+# Uploads use PyPI trusted publishing (OIDC), so no PyPI token is stored in
+# GitHub. One-time setup on pypi.org, by an owner of the redisbeat project:
+# Manage project -> Publishing -> add a GitHub publisher with
+#   owner: liuliqiang, repository: redisbeat,
+#   workflow: publish.yml, environment: pypi
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check the tag is on master
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/master || {
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on master"
+            exit 1
+          }
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade build twine
+          python -m build
+          python -m twine check dist/*
+      - name: Check the tag matches the version in setup.py
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          ls dist
+          [ -f "dist/redisbeat-$version.tar.gz" ] || {
+            echo "::error::tag $GITHUB_REF_NAME does not match the version in setup.py"
+            exit 1
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/redisbeat/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

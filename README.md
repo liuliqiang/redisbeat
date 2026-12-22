@@ -284,3 +284,17 @@ End-to-end tests start one of the `example/` demos and check that the static tas
 ```
 
 `--static-task` also waits for the task from `CELERYBEAT_SCHEDULE`; leave it out for demos that don't define one. Each run tears its stack down on exit.
+
+# Releasing
+
+`.github/workflows/publish.yml` publishes to PyPI when a version tag is pushed:
+
+1. Bump `version` in `setup.py` and merge that to master.
+2. Tag the merge commit and push the tag:
+
+    ```
+    # git tag v1.2.7
+    # git push origin v1.2.7
+    ```
+
+The workflow first runs the unit and e2e tests (everything in `test.yml` except the cluster demo). It refuses to publish unless the tag is on master and matches the version in `setup.py`. It then builds the sdist and wheel and uploads them using PyPI trusted publishing, so no PyPI token is stored in GitHub. The trusted publisher has to be registered once on pypi.org (see the comment at the top of `publish.yml`).

@@ -5,6 +5,8 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
+  # publish.yml runs the suite before every release.
+  workflow_call:
   schedule:
     # Weekly, Monday 03:00 UTC. Also the only automatic run of the cluster
     # e2e job, which is too heavy for every pull request.
@@ -29,7 +31,7 @@ jobs:
     env:
       PYTHON_VERSION: ${{ matrix.python }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Build test image
         run: docker compose -f t/docker-compose.yml build test
       - name: Run unit tests
@@ -56,7 +58,7 @@ jobs:
           - example: celery5
             args: ""
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Run example end to end
         run: t/e2e.sh example/${{ matrix.example }} ${{ matrix.args }}
 
@@ -66,6 +68,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Run example end to end
         run: t/e2e.sh example/cluster --static-task
