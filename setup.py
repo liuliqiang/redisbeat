@@ -1,32 +1,11 @@
 #!/usr/bin/env python
-import sys
-try:
-    import setuptools
-    import setuptools.command.test
-    from setuptools import find_packages, setup
-except ImportError:
-    from distutils.core import setup, find_packages
-# To use a consistent encoding
+from setuptools import find_packages, setup
 
 # Get the long description from the README file
 long_desc = """
 Redis Scheduler For Celery, Support Add Task Dynamic
 See more @ https//liqiang.io/opensources/redisbeat
 """
-
-
-class pytest(setuptools.command.test.test):
-    user_options = [('pytest-args=', 'a', 'Arguments to pass to py.test')]
-
-    def initialize_options(self):
-        setuptools.command.test.test.initialize_options(self)
-        self.pytest_args = []
-
-    def run_tests(self):
-        import pytest as _pytest
-        sys.exit(_pytest.main(self.pytest_args))
-
-
 
 
 setup(
@@ -48,8 +27,6 @@ setup(
 
     # Choose your license
     license='MIT',
-
-    cmdclass={'test': pytest},
 
     # See https://pypi.python.org/pypi?%3Aaction=list_classifiers
     classifiers=[
@@ -81,7 +58,9 @@ setup(
 
     # You can just specify the packages manually here if your project is
     # simple. Or you can use find_packages().
-    packages=find_packages(exclude=['contrib', 'docs', 'tests']),
+    # t/ holds the tests; keep it out of the wheel, where it would be
+    # installed as a top-level package named `t`.
+    packages=find_packages(exclude=['t', 't.*', 'contrib', 'docs', 'tests']),
 
     # Alternatively, if you want to distribute just a my_module.py, uncomment
     # this:
