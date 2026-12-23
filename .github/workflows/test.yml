@@ -1,0 +1,71 @@
+name: test
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Weekly, Monday 03:00 UTC. Also the only automatic run of the cluster
+    # e2e job, which is too heavy for every pull request.
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: unit (py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.8", "3.11", "3.13"]
+    env:
+      PYTHON_VERSION: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build test image
+        run: docker compose -f t/docker-compose.yml build test
+      - name: Run unit tests
+        run: docker compose -f t/docker-compose.yml run --rm test
+      - name: Tear down
+        if: always()
+        run: docker compose -f t/docker-compose.yml down -v
+
+  e2e:
+    name: e2e (${{ matrix.example }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # celery 3.1 / Python 3.6 / redis-py 2.x: the only coverage of
+          # redis-py 2.x, which the unit tests can't run against.
+          - example: celery3
+            args: --static-task
+          - example: celery4
+            args: --static-task
+          # The celery5 demo has no static schedule outside its "devops" host.
+          - example: celery5
+            args: ""
+    steps:
+      - uses: actions/checkout@v5
+      - name: Run example end to end
+        run: t/e2e.sh example/${{ matrix.example }} ${{ matrix.args }}
+
+  e2e-cluster:
+    name: e2e (cluster)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Run example end to end
+        run: t/e2e.sh example/cluster --static-task
