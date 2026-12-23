@@ -53,6 +53,8 @@ Static tasks from `CELERYBEAT_SCHEDULE` repopulate on the next boot. Dynamic tas
 
 # Installation
 
+`redisbeat` needs Python 3.7 or newer. On older Pythons (2.7, 3.5, 3.6), pip installs 1.2.6, the last release that supports them.
+
 `redisbeat` can be easily installed using setuptools or pip.
 
     # pip install redisbeat

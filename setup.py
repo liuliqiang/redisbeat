@@ -45,13 +45,21 @@ setup(
 
         # Specify the Python versions you support here. In particular, ensure
         # that you indicate whether you support Python 2, Python 3 or both.
-        'Programming Language :: Python :: 2',
-        'Programming Language :: Python :: 2.7',
         'Programming Language :: Python :: 3',
-        'Programming Language :: Python :: 3.5',
-        'Programming Language :: Python :: 3.6',
+        'Programming Language :: Python :: 3 :: Only',
+        'Programming Language :: Python :: 3.7',
+        'Programming Language :: Python :: 3.8',
         'Programming Language :: Python :: 3.9',
+        'Programming Language :: Python :: 3.10',
+        'Programming Language :: Python :: 3.11',
+        'Programming Language :: Python :: 3.12',
+        'Programming Language :: Python :: 3.13',
     ],
+
+    # jsonpickle>=3.3.0 (below) needs Python 3.7+. Declaring it here makes
+    # pip on older Pythons skip this release and install 1.2.6, the last one
+    # that supports Python 2.7 and 3.6, instead of failing to find jsonpickle.
+    python_requires='>=3.7',
 
     # What does your project relate to?
     keywords="celery scheduler redis beat",
