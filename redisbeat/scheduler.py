@@ -120,6 +120,12 @@ class RedisScheduler(Scheduler):
                 'celery:beat:task_lock', timeout=self.lock_ttl)
             self._lock_acquired = self._lock.acquire(blocking=False)
         
+    def _zadd(self, member, score):
+        # Issue ZADD as a raw command: redis-py 2.x takes ``zadd(key, score,
+        # member)`` while 3.x+ takes ``zadd(key, {member: score})``. celery 3.1
+        # / kombu 3.0 need redis-py < 3, so we can't rely on either signature.
+        return self.rdb.execute_command('ZADD', self.key, score, member)
+
     def _remove_db(self):
         linfo("remove db now")
         self.rdb.delete(self.key)
@@ -148,7 +154,7 @@ class RedisScheduler(Scheduler):
             next_run_time = self._when(new_task, next_run_interval)
 
             self.rdb.zrem(self.key, entry)
-            self.rdb.zadd(self.key, {self.codec.encode(new_task): next_run_time})
+            self._zadd(self.codec.encode(new_task), next_run_time)
     
     def merge_inplace(self, tasks):
         """Reconcile in-memory schedule config with what's persisted in Redis.
@@ -184,7 +190,7 @@ class RedisScheduler(Scheduler):
             next_run_time = self._when(e, next_run_interval)
             linfo("add task entry: %s, next_run_time:%s to db",
                   task_name, next_run_time)
-            self.rdb.zadd(self.key, {self.codec.encode(e): next_run_time})
+            self._zadd(self.codec.encode(e), next_run_time)
 
     def _calculate_next_run_time_with_init_policy(self, entry):
         if self.schedule_init_policy == INIT_POLICY_RESET:
@@ -225,7 +231,7 @@ class RedisScheduler(Scheduler):
         e = self.Entry(app=current_app, **kwargs)
         _, next_run_interval = e.is_due()
         next_run_time = self._when(e, next_run_interval)
-        self.rdb.zadd(self.key, {self.codec.encode(e): next_run_time})
+        self._zadd(self.codec.encode(e), next_run_time)
         return True
 
     def remove(self, task_key):
@@ -275,7 +281,7 @@ class RedisScheduler(Scheduler):
                 else:
                     debug('%s sent. id->%s', entry.task, result)
                 self.rdb.zrem(self.key, task)
-                self.rdb.zadd(self.key, {self.codec.encode(next_entry): self._when(next_entry, next_run_time) or 0})
+                self._zadd(self.codec.encode(next_entry), self._when(next_entry, next_run_time) or 0)
 
         next_task = self.rdb.zrangebyscore(self.key, 0, MAXINT, withscores=True, num=1, start=0)
         if not next_task:

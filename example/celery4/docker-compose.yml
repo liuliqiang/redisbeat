@@ -1,6 +1,6 @@
 # Standalone redisbeat example pinned to celery 4.x.
 #
-# This is the legacy companion to ../standalone/ (which targets
+# This is the legacy companion to ../celery5/ (which targets
 # celery 5). Use this if you're stuck on celery 4 -- everything else
 # (redisbeat, jsonpickle, Python 3.8) is the same shape.
 #
@@ -23,6 +23,12 @@ services:
       - redis
     stdin_open: true
     tty: true
+    # With `tty: true` and no attached client (`up -d`), the pty is 0x0.
+    # Python 3.8's shutil.get_terminal_size() then reports 0 columns, and
+    # celery 4's CLI crashes at startup with
+    # "ValueError: invalid width -2 (must be > 0)".
+    environment:
+      COLUMNS: "80"
 
   beat:
     container_name: beat-celery4
@@ -38,6 +44,9 @@ services:
       - redis
     stdin_open: true
     tty: true
+    # See the note on the worker service.
+    environment:
+      COLUMNS: "80"
 
   redis:
     container_name: redis-celery4
