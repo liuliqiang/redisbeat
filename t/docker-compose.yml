@@ -8,6 +8,9 @@
 #
 # Pick the Python version with PYTHON_VERSION (default 3.11), e.g.
 #   PYTHON_VERSION=3.8 docker compose -f t/docker-compose.yml build test
+# and the server with REDIS_IMAGE (default redis:7-alpine), e.g.
+#   REDIS_IMAGE=redis:4.0-alpine docker compose -f t/docker-compose.yml run --rm test
+# Any image with redis-server and redis-cli works, Valkey's included.
 # Extra pytest arguments go after `test`, e.g. `run --rm test pytest -k cluster t`.
 
 name: redisbeat-test
@@ -15,7 +18,7 @@ name: redisbeat-test
 services:
 
   redis:
-    image: redis:7-alpine
+    image: ${REDIS_IMAGE:-redis:7-alpine}
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 1s

@@ -19,15 +19,35 @@ concurrency:
 
 jobs:
   unit:
-    name: unit (py${{ matrix.python }})
+    name: unit (py${{ matrix.python }}, ${{ matrix.redis }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         python: ["3.8", "3.11", "3.13"]
+        redis: ["redis:7-alpine"]
+        # The other servers run on one Python only: the server is what
+        # changes here, not the client. The floating tags pick up new patch
+        # releases, which the weekly run also checks.
+        include:
+          # Oldest one: no ACLs, and replicas get EVAL as the script itself.
+          - python: "3.11"
+            redis: "redis:4.0-alpine"
+          # From 5.0, replicas get a script's writes instead of the script.
+          - python: "3.11"
+            redis: "redis:5.0-alpine"
+          # First line with ACLs, so tests that need them run instead of skip.
+          - python: "3.11"
+            redis: "redis:6.2-alpine"
+          - python: "3.11"
+            redis: "redis:8-alpine"
+          # The Linux Foundation fork that several cloud providers now offer.
+          - python: "3.11"
+            redis: "valkey/valkey:8-alpine"
     env:
       PYTHON_VERSION: ${{ matrix.python }}
+      REDIS_IMAGE: ${{ matrix.redis }}
     steps:
       - uses: actions/checkout@v5
       - name: Build test image
