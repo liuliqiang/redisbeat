@@ -22,7 +22,7 @@ from celery import current_app
 from celery.utils.log import get_logger
 from redis import StrictRedis
 from redis.sentinel import Sentinel
-from redis.exceptions import LockError
+from redis.exceptions import LockError, ResponseError, WatchError
 try:
     import urllib.parse as urlparse
 except ImportError:
@@ -46,6 +46,7 @@ from redisbeat.constants import (
     BROKER_TRANSPORT_OPTIONS,
     MULTI_NODE_MODE,
     LOCK_TTL,
+    USE_LUA,
 )
 
 
@@ -70,6 +71,24 @@ if redis.call('ZREM', KEYS[1], ARGV[1]) == 1 then
 end
 return 0
 """
+
+# Substrings of the errors Redis (or a proxy) returns when EVAL itself is
+# unavailable: renamed or disabled ("unknown command"), denied by an ACL
+# ("NOPERM ... no permissions", with or without the prefix depending on the
+# redis-py version), or not implemented. Other errors, such as OOM or
+# MISCONF, would hit the WATCH/MULTI path too, so they are raised instead.
+NO_SCRIPTING_ERRORS = (
+    'unknown command',
+    'noperm',
+    'no permissions',
+    'not supported',
+    'unsupported',
+)
+
+
+def scripting_unavailable(exc):
+    message = str(exc).lower()
+    return any(s in message for s in NO_SCRIPTING_ERRORS)
 
 
 class EncodeException(Exception):
@@ -97,6 +116,9 @@ class RedisScheduler(Scheduler):
     # How many times remove() reads the schedule again when tick() rewrites
     # the entry it is about to delete.
     remove_retries = 5
+    # How many times _replace() retries its WATCH/MULTI transaction when
+    # another client writes to the schedule key between WATCH and EXEC.
+    replace_retries = 10
 
     def __init__(self, *args, **kwargs):
         app = kwargs['app']
@@ -111,6 +133,9 @@ class RedisScheduler(Scheduler):
                 "unexpected init policy '{0}', expected one of {1}".format(
                     self.schedule_init_policy, INIT_POLICIES))
         self.max_interval = 2  # default max interval is 2 seconds
+        # Reschedule entries with a Lua script (default) or, when False, with
+        # a WATCH/MULTI transaction. See _replace().
+        self.use_lua = app.conf.get(USE_LUA, True)
         self.schedule_url = app.conf.get(BROKER_URL, "redis://localhost:6379")
         # using sentinels
         # supports 'sentinel://:pass@host:port/db
@@ -148,9 +173,52 @@ class RedisScheduler(Scheduler):
 
         Returns False, and adds nothing, if ``old_member`` is no longer in
         the schedule because :meth:`remove` deleted it concurrently.
+
+        Uses a Lua script unless ``CELERY_REDIS_SCHEDULER_USE_LUA`` is False.
+        If Redis refuses EVAL itself, falls back to WATCH/MULTI for the rest
+        of this scheduler's life.
         """
-        return bool(self.rdb.eval(REPLACE_ENTRY_SCRIPT, 1, self.key,
-                                  old_member, score, new_member))
+        if self.use_lua:
+            try:
+                return bool(self.rdb.eval(REPLACE_ENTRY_SCRIPT, 1, self.key,
+                                          old_member, score, new_member))
+            except ResponseError as exc:
+                if not scripting_unavailable(exc):
+                    raise
+                warning("Redis refused EVAL (%s); rescheduling with "
+                        "WATCH/MULTI from now on. Set %s = False to skip "
+                        "the Lua attempt.", exc, USE_LUA)
+                self.use_lua = False
+        return self._replace_with_watch(old_member, new_member, score)
+
+    def _replace_with_watch(self, old_member, new_member, score):
+        """:meth:`_replace` as a WATCH/MULTI transaction, for setups where
+        Lua is unavailable or unwanted. On Redis Cluster this needs
+        redis-py >= 6.1."""
+        # transaction=True is the default for a standalone client, but
+        # RedisCluster only allows WATCH on a transactional pipeline.
+        pipe = self.rdb.pipeline(transaction=True)
+        try:
+            for _ in range(self.replace_retries):
+                try:
+                    pipe.watch(self.key)
+                    if pipe.zscore(self.key, old_member) is None:
+                        return False
+                    pipe.multi()
+                    pipe.zrem(self.key, old_member)
+                    # Raw ZADD for the same reason as _zadd().
+                    pipe.execute_command('ZADD', self.key, score, new_member)
+                    pipe.execute()
+                    return True
+                except WatchError:
+                    # Another client wrote to the schedule key after WATCH;
+                    # check again whether old_member is still there.
+                    continue
+        finally:
+            pipe.reset()
+        warning("gave up rescheduling an entry after %d conflicting writes; "
+                "the next tick will retry", self.replace_retries)
+        return False
 
     def _remove_db(self):
         linfo("remove db now")
@@ -180,8 +248,8 @@ class RedisScheduler(Scheduler):
             next_run_time = self._when(new_task, next_run_interval)
 
             if not self._replace(entry, self.codec.encode(new_task), next_run_time):
-                debug("task entry(%s) was removed during init, not re-adding",
-                      decode_task.name)
+                debug("task entry(%s) was removed or changed during init, "
+                      "not re-adding", decode_task.name)
     
     def merge_inplace(self, tasks):
         """Reconcile in-memory schedule config with what's persisted in Redis.
@@ -315,7 +383,8 @@ class RedisScheduler(Scheduler):
                 # task and don't write it back.
                 if not self._replace(task, self.codec.encode(next_entry),
                                      self._when(next_entry, next_run_time) or 0):
-                    debug("task entry %s was removed, not sending it", entry.name)
+                    debug("task entry %s was removed or changed, not sending it",
+                          entry.name)
                     continue
                 try:
                     linfo("add task entry: %s to publisher", entry.name)

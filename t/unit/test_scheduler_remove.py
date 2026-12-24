@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 # encoding: utf-8
-"""remove() racing beat's own rescheduling (tick() and setup_schedule()).
+"""remove() racing beat's own rescheduling (tick() and setup_schedule()),
+and the two ways _replace() makes rescheduling atomic: a Lua script or a
+WATCH/MULTI transaction.
 
 These tests require a live Redis at ``$REDIS_URL`` (default
 ``redis://localhost:6379``). Each race is made deterministic by doing the
@@ -14,6 +16,11 @@ from unittest import mock
 
 from celery import Celery
 from redis import StrictRedis
+from redis.exceptions import ResponseError
+try:
+    import urllib.parse as urlparse
+except ImportError:
+    import urlparse
 
 from redisbeat import RedisScheduler
 
@@ -21,23 +28,30 @@ from redisbeat import RedisScheduler
 redis_key = "celery:beat:order_tasks"
 
 
-class TestRemoveRaces(unittest.TestCase):
+class SchedulerTestCase(unittest.TestCase):
+    # Value of CELERY_REDIS_SCHEDULER_USE_LUA for the scheduler under test.
+    use_lua = True
+
     def setUp(self):
-        super(TestRemoveRaces, self).setUp()
+        super(SchedulerTestCase, self).setUp()
         self.redis_url = os.environ.get('REDIS_URL', 'redis://localhost:6379')
         self.redis_cli = StrictRedis.from_url(self.redis_url)
         self.redis_cli.delete(redis_key)
-
-        self.app = Celery('tasks', backend=self.redis_url, broker=self.redis_url)
-        self.app.conf.update(
-            CELERY_REDIS_SCHEDULER_URL=self.redis_url,
-            CELERYBEAT_SCHEDULE={},
-        )
+        self.app = self._make_app(self.redis_url)
         self.scheduler = RedisScheduler(app=self.app, skip_init=True)
 
     def tearDown(self):
         self.redis_cli.delete(redis_key)
-        super(TestRemoveRaces, self).tearDown()
+        super(SchedulerTestCase, self).tearDown()
+
+    def _make_app(self, scheduler_url):
+        app = Celery('tasks', backend=self.redis_url, broker=self.redis_url)
+        app.conf.update(
+            CELERY_REDIS_SCHEDULER_URL=scheduler_url,
+            CELERY_REDIS_SCHEDULER_USE_LUA=self.use_lua,
+            CELERYBEAT_SCHEDULE={},
+        )
+        return app
 
     # ------------------------------------------------------------------ helpers
 
@@ -63,6 +77,13 @@ class TestRemoveRaces(unittest.TestCase):
         self.redis_cli.zrem(redis_key, blob)
         self.redis_cli.zadd(redis_key, {self.scheduler.codec.encode(entry): 0})
 
+    def _tick_collecting_sent(self):
+        sent = []
+        with mock.patch.object(self.scheduler, 'apply_async',
+                               side_effect=lambda e, *a, **kw: sent.append(e.name)):
+            self.scheduler.tick()
+        return sent
+
     def _zrange_returning_first(self, stale):
         """A zrange whose first call returns ``stale``, as if the schedule
         changed right after remove() read it."""
@@ -76,6 +97,8 @@ class TestRemoveRaces(unittest.TestCase):
             return real_zrange(*args, **kwargs)
         return zrange
 
+
+class TestRemoveRaces(SchedulerTestCase):
     # ---------------------------------------------------------------- remove()
 
     def test_remove_missing_task(self):
@@ -173,6 +196,169 @@ class TestRemoveRaces(unittest.TestCase):
             RedisScheduler(app=self.app)
 
         self.assertEqual(self._names(), [])
+
+
+class TestRemoveRacesWithWatch(TestRemoveRaces):
+    """The same races, with CELERY_REDIS_SCHEDULER_USE_LUA = False."""
+    use_lua = False
+
+    def setUp(self):
+        super(TestRemoveRacesWithWatch, self).setUp()
+        eval_patch = mock.patch.object(
+            self.scheduler.rdb, 'eval',
+            side_effect=AssertionError('EVAL must not be used'))
+        eval_patch.start()
+        self.addCleanup(eval_patch.stop)
+
+
+class TestWatchTransaction(SchedulerTestCase):
+    use_lua = False
+
+    def _pipeline_writing_before_first_multi(self, write):
+        """A pipeline whose first multi() is preceded by ``write``, done on
+        another connection, as if another client wrote between WATCH and
+        MULTI."""
+        real_pipeline = self.scheduler.rdb.pipeline
+        multis = []
+
+        def pipeline(*args, **kwargs):
+            pipe = real_pipeline(*args, **kwargs)
+            real_multi = pipe.multi
+
+            def multi():
+                multis.append(1)
+                if len(multis) == 1:
+                    write()
+                return real_multi()
+            pipe.multi = multi
+            return pipe
+        return pipeline, multis
+
+    def test_retries_after_a_conflicting_write(self):
+        self._add('task', seconds=1)
+        self._add('other', seconds=20)
+        self._make_due('task')
+        pipeline, multis = self._pipeline_writing_before_first_multi(
+            lambda: self.redis_cli.zadd(redis_key, {self._blob('other'): 10 ** 12}))
+
+        with mock.patch.object(self.scheduler.rdb, 'pipeline', side_effect=pipeline):
+            sent = self._tick_collecting_sent()
+
+        self.assertEqual(len(multis), 2)  # EXEC aborted once, then succeeded
+        self.assertEqual(sent, ['task'])
+        entries = {e.name: e for e in self.scheduler.list()}
+        self.assertEqual(sorted(entries), ['other', 'task'])
+        self.assertEqual(entries['task'].total_run_count, 1)
+
+    def test_entry_removed_between_watch_and_exec_is_not_written_back(self):
+        self._add('task', seconds=1)
+        self._make_due('task')
+        pipeline, multis = self._pipeline_writing_before_first_multi(
+            lambda: self.assertTrue(self.scheduler.remove('task')))
+
+        with mock.patch.object(self.scheduler.rdb, 'pipeline', side_effect=pipeline):
+            sent = self._tick_collecting_sent()
+
+        self.assertEqual(len(multis), 1)  # retry saw the entry gone
+        self.assertEqual(sent, [])
+        self.assertEqual(self._names(), [])
+
+    def test_gives_up_after_replace_retries(self):
+        self._add('task', seconds=1)
+        self._add('other', seconds=20)
+        self._make_due('task')
+        self.scheduler.replace_retries = 3
+        real_pipeline = self.scheduler.rdb.pipeline
+        multis = []
+
+        def pipeline(*args, **kwargs):
+            pipe = real_pipeline(*args, **kwargs)
+            real_multi = pipe.multi
+
+            def multi():
+                multis.append(1)
+                self.redis_cli.zadd(redis_key,
+                                    {self._blob('other'): 10 ** 12 + len(multis)})
+                return real_multi()
+            pipe.multi = multi
+            return pipe
+
+        with mock.patch.object(self.scheduler.rdb, 'pipeline', side_effect=pipeline):
+            with self.assertLogs('redisbeat.scheduler', 'WARNING'):
+                sent = self._tick_collecting_sent()
+
+        self.assertEqual(len(multis), 3)
+        self.assertEqual(sent, [])
+        # The due entry is untouched, so the next tick tries again.
+        entries = {e.name: e for e in self.scheduler.list()}
+        self.assertEqual(entries['task'].total_run_count, 0)
+
+
+class TestLuaFallback(SchedulerTestCase):
+    use_lua = True
+
+    def test_falls_back_to_watch_when_eval_is_an_unknown_command(self):
+        self._add('task', seconds=1)
+        self._make_due('task')
+
+        with mock.patch.object(
+                self.scheduler.rdb, 'eval',
+                side_effect=ResponseError("unknown command 'EVAL', with args "
+                                          "beginning with: ")) as eval_:
+            with self.assertLogs('redisbeat.scheduler', 'WARNING') as logs:
+                sent = self._tick_collecting_sent()
+                self._make_due('task')
+                sent += self._tick_collecting_sent()
+
+        self.assertEqual(sent, ['task', 'task'])
+        self.assertFalse(self.scheduler.use_lua)
+        self.assertEqual(eval_.call_count, 1)  # not retried after falling back
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(self.scheduler.list()[0].total_run_count, 2)
+
+    def test_other_redis_errors_are_raised(self):
+        self._add('task', seconds=1)
+        self._make_due('task')
+        before = self.redis_cli.zrange(redis_key, 0, -1, withscores=True)
+
+        with mock.patch.object(
+                self.scheduler.rdb, 'eval',
+                side_effect=ResponseError("OOM command not allowed when used "
+                                          "memory > 'maxmemory'.")):
+            with self.assertRaises(ResponseError):
+                self._tick_collecting_sent()
+
+        self.assertTrue(self.scheduler.use_lua)
+        self.assertEqual(self.redis_cli.zrange(redis_key, 0, -1, withscores=True),
+                         before)
+
+    def test_falls_back_to_watch_when_an_acl_denies_scripting(self):
+        """A real Redis 6+ ACL user without @scripting."""
+        user, password = 'redisbeat-test-noscript', 'noscript'
+        try:
+            self.redis_cli.execute_command(
+                'ACL', 'SETUSER', user, 'reset', 'on', '>' + password,
+                '~*', '+@all', '-@scripting')
+        except ResponseError as exc:
+            self.skipTest('Redis without ACL support: %s' % exc)
+        self.addCleanup(self.redis_cli.execute_command, 'ACL', 'DELUSER', user)
+
+        url = urlparse.urlparse(self.redis_url)
+        acl_url = url._replace(netloc='%s:%s@%s' % (
+            user, password, url.netloc.rsplit('@', 1)[-1])).geturl()
+        self.scheduler = RedisScheduler(app=self._make_app(acl_url),
+                                        skip_init=True)
+        with self.assertRaises(ResponseError):
+            self.scheduler.rdb.eval('return 1', 0)  # the ACL really applies
+
+        self._add('task', seconds=1)
+        self._make_due('task')
+        with self.assertLogs('redisbeat.scheduler', 'WARNING'):
+            sent = self._tick_collecting_sent()
+
+        self.assertEqual(sent, ['task'])
+        self.assertFalse(self.scheduler.use_lua)
+        self.assertEqual(self.scheduler.list()[0].total_run_count, 1)
 
 
 if __name__ == '__main__':
