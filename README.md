@@ -248,6 +248,23 @@ Requires `redis-py >= 4.1`. A full docker-compose stack with a 6-node cluster li
 # docker compose up --build
 ```
 
+### Lua scripts, WATCH/MULTI and cross-datacenter replication
+
+To reschedule a task, beat swaps its schedule entry for a new one in a single atomic step, so a concurrent `remove()` can't be undone. By default this runs a small Lua script (`EVAL`). To use a `WATCH`/`MULTI` transaction instead:
+
+```python
+CELERY_REDIS_SCHEDULER_USE_LUA = False
+```
+
+Turn Lua off when something between you and Redis can't handle scripts, for example:
+
+- Redis 4.x or older behind a replication or cross-datacenter sync tool that can't replay `EVAL`. From Redis 5 on, replicas and the AOF receive the script's writes as a plain `MULTI`/`EXEC` transaction rather than the script, so this only matters for older servers.
+- A provider, proxy or ACL that doesn't allow scripting. If Redis rejects `EVAL` as an unknown command or for lack of permission, redisbeat logs a warning and switches to `WATCH`/`MULTI` on its own.
+
+Keep the default if you go through a proxy that supports scripts but not transactions, such as twemproxy. On Redis Cluster, `WATCH`/`MULTI` needs redis-py 6.1 or newer. Multi-node mode (below) uses redis-py's lock, which always runs Lua scripts.
+
+If two datacenters each write to their own Redis and sync both ways, neither option keeps the swap atomic: point every beat, and every process that calls `add()` or `remove()`, at the same primary.
+
 ### Multiple node support
 
 For running `redisbeat` in multi node deployment, it uses redis lock to prevent same task to be executed mutiple times.
