@@ -20,7 +20,7 @@ class TestDynamicOeration(unittest.TestCase):
         
         self.redis_url = os.environ.get('REDIS_URL', 'redis://localhost:6379')
         self.redis_cli = StrictRedis.from_url(self.redis_url)
-        self.redis_cli.zpopmin(redis_key, count=1000)
+        self.redis_cli.delete(redis_key)
 
     def test_add_tasks(self):
         app = Celery('tasks', backend=self.redis_url, broker=self.redis_url)

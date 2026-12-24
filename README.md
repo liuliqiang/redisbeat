@@ -291,6 +291,8 @@ Unit tests, in a container next to a throwaway Redis (`PYTHON_VERSION` defaults 
 # docker compose -f t/docker-compose.yml down -v
 ```
 
+`REDIS_IMAGE` picks the server (default `redis:7-alpine`). Any image with `redis-server` and `redis-cli` works, e.g. `REDIS_IMAGE=redis:4.0-alpine` or `REDIS_IMAGE=valkey/valkey:8-alpine`. CI runs Redis 4.0, 5.0, 6.2, 7 and 8, and Valkey 8.
+
 To run them against a Redis you already have instead, set `REDIS_URL` (default `redis://localhost:6379`) and run `python -m pytest t`. The tests delete the `celery:beat:order_tasks` key, so don't point them at a Redis you care about.
 
 End-to-end tests start one of the `example/` demos and check that the static task runs, that `add_task.py` and `rem_task.py` add and remove a task, and that worker and beat never restart:
