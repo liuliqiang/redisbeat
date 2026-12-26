@@ -1,0 +1,93 @@
+name: test
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+  # publish.yml runs the suite before every release.
+  workflow_call:
+  schedule:
+    # Weekly, Monday 03:00 UTC. Also the only automatic run of the cluster
+    # e2e job, which is too heavy for every pull request.
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: unit (py${{ matrix.python }}, ${{ matrix.redis }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.8", "3.11", "3.13"]
+        redis: ["redis:7-alpine"]
+        # The other servers run on one Python only: the server is what
+        # changes here, not the client. The floating tags pick up new patch
+        # releases, which the weekly run also checks.
+        include:
+          # Oldest one: no ACLs, and replicas get EVAL as the script itself.
+          - python: "3.11"
+            redis: "redis:4.0-alpine"
+          # From 5.0, replicas get a script's writes instead of the script.
+          - python: "3.11"
+            redis: "redis:5.0-alpine"
+          # First line with ACLs, so tests that need them run instead of skip.
+          - python: "3.11"
+            redis: "redis:6.2-alpine"
+          - python: "3.11"
+            redis: "redis:8-alpine"
+          # The Linux Foundation fork that several cloud providers now offer.
+          - python: "3.11"
+            redis: "valkey/valkey:8-alpine"
+    env:
+      PYTHON_VERSION: ${{ matrix.python }}
+      REDIS_IMAGE: ${{ matrix.redis }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build test image
+        run: docker compose -f t/docker-compose.yml build test
+      - name: Run unit tests
+        run: docker compose -f t/docker-compose.yml run --rm test
+      - name: Tear down
+        if: always()
+        run: docker compose -f t/docker-compose.yml down -v
+
+  e2e:
+    name: e2e (${{ matrix.example }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # celery 3.1 / Python 3.6 / redis-py 2.x: the only coverage of
+          # redis-py 2.x, which the unit tests can't run against.
+          - example: celery3
+            args: --static-task
+          - example: celery4
+            args: --static-task
+          # The celery5 demo has no static schedule outside its "devops" host.
+          - example: celery5
+            args: ""
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run example end to end
+        run: t/e2e.sh example/${{ matrix.example }} ${{ matrix.args }}
+
+  e2e-cluster:
+    name: e2e (cluster)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run example end to end
+        run: t/e2e.sh example/cluster --static-task

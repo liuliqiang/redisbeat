@@ -2,10 +2,12 @@
 # encoding: utf-8
 """Integration tests for the four init policies.
 
-These tests require a live Redis at ``localhost:6379`` -- they are unit-style
-in shape but exercise real Redis to make sure the serialized schedule has the
-score / ``last_run_at`` shape each policy promises.
+These tests require a live Redis at ``$REDIS_URL`` (default
+``redis://localhost:6379``) -- they are unit-style in shape but exercise
+real Redis to make sure the serialized schedule has the score /
+``last_run_at`` shape each policy promises.
 """
+import os
 import time
 from datetime import timedelta
 import unittest
@@ -32,7 +34,7 @@ class TestSchedulerInitPolicy(unittest.TestCase):
     def setUp(self):
         super(TestSchedulerInitPolicy, self).setUp()
 
-        self.redis_url = 'redis://localhost:6379'
+        self.redis_url = os.environ.get('REDIS_URL', 'redis://localhost:6379')
         self.redis_cli = StrictRedis.from_url(self.redis_url)
         self.redis_cli.delete(redis_key)
 

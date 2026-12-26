@@ -23,7 +23,7 @@ from celery import current_app
 from celery.utils.log import get_logger
 from redis import StrictRedis
 from redis.sentinel import Sentinel
-from redis.exceptions import LockError
+from redis.exceptions import LockError, ResponseError, WatchError
 try:
     import urllib.parse as urlparse
 except ImportError:
@@ -47,6 +47,7 @@ from redisbeat.constants import (
     BROKER_TRANSPORT_OPTIONS,
     MULTI_NODE_MODE,
     LOCK_TTL,
+    USE_LUA,
 )
 
 
@@ -58,6 +59,37 @@ default_transport_options = {
     "master_name": "mymaster",
 }
 default_broker_key = "celery:beat:order_tasks"
+
+# Swap a schedule entry for its rescheduled version in one atomic step.
+# KEYS[1]: schedule key; ARGV: old member, new score, new member.
+# Returns 1 if the old member was still there and got replaced. Returns 0
+# if it was gone (remove() deleted it in the meantime); then nothing is
+# added, so a removed task can't be written back.
+REPLACE_ENTRY_SCRIPT = """
+if redis.call('ZREM', KEYS[1], ARGV[1]) == 1 then
+    redis.call('ZADD', KEYS[1], ARGV[2], ARGV[3])
+    return 1
+end
+return 0
+"""
+
+# Substrings of the errors Redis (or a proxy) returns when EVAL itself is
+# unavailable: renamed or disabled ("unknown command"), denied by an ACL
+# ("NOPERM ... no permissions", with or without the prefix depending on the
+# redis-py version), or not implemented. Other errors, such as OOM or
+# MISCONF, would hit the WATCH/MULTI path too, so they are raised instead.
+NO_SCRIPTING_ERRORS = (
+    'unknown command',
+    'noperm',
+    'no permissions',
+    'not supported',
+    'unsupported',
+)
+
+
+def scripting_unavailable(exc):
+    message = str(exc).lower()
+    return any(s in message for s in NO_SCRIPTING_ERRORS)
 
 
 class EncodeException(Exception):
@@ -82,6 +114,13 @@ class Codec(object):
 
 
 class RedisScheduler(Scheduler):
+    # How many times remove() reads the schedule again when tick() rewrites
+    # the entry it is about to delete.
+    remove_retries = 5
+    # How many times _replace() retries its WATCH/MULTI transaction when
+    # another client writes to the schedule key between WATCH and EXEC.
+    replace_retries = 10
+
     def __init__(self, *args, **kwargs):
         app = kwargs['app']
         self.skip_init = kwargs.get('skip_init', False)
@@ -95,6 +134,9 @@ class RedisScheduler(Scheduler):
                 "unexpected init policy '{0}', expected one of {1}".format(
                     self.schedule_init_policy, INIT_POLICIES))
         self.max_interval = 2  # default max interval is 2 seconds
+        # Reschedule entries with a Lua script (default) or, when False, with
+        # a WATCH/MULTI transaction. See _replace().
+        self.use_lua = app.conf.get(USE_LUA, True)
         self.schedule_url = app.conf.get(BROKER_URL, "redis://localhost:6379")
         # using sentinels
         # supports 'sentinel://:pass@host:port/db
@@ -121,6 +163,64 @@ class RedisScheduler(Scheduler):
                 'celery:beat:task_lock', timeout=self.lock_ttl)
             self._lock_acquired = self._lock.acquire(blocking=False)
         
+    def _zadd(self, member, score):
+        # Issue ZADD as a raw command: redis-py 2.x takes ``zadd(key, score,
+        # member)`` while 3.x+ takes ``zadd(key, {member: score})``. celery 3.1
+        # / kombu 3.0 need redis-py < 3, so we can't rely on either signature.
+        return self.rdb.execute_command('ZADD', self.key, score, member)
+
+    def _replace(self, old_member, new_member, score):
+        """Atomically replace ``old_member`` with ``new_member`` at ``score``.
+
+        Returns False, and adds nothing, if ``old_member`` is no longer in
+        the schedule because :meth:`remove` deleted it concurrently.
+
+        Uses a Lua script unless ``CELERY_REDIS_SCHEDULER_USE_LUA`` is False.
+        If Redis refuses EVAL itself, falls back to WATCH/MULTI for the rest
+        of this scheduler's life.
+        """
+        if self.use_lua:
+            try:
+                return bool(self.rdb.eval(REPLACE_ENTRY_SCRIPT, 1, self.key,
+                                          old_member, score, new_member))
+            except ResponseError as exc:
+                if not scripting_unavailable(exc):
+                    raise
+                warning("Redis refused EVAL (%s); rescheduling with "
+                        "WATCH/MULTI from now on. Set %s = False to skip "
+                        "the Lua attempt.", exc, USE_LUA)
+                self.use_lua = False
+        return self._replace_with_watch(old_member, new_member, score)
+
+    def _replace_with_watch(self, old_member, new_member, score):
+        """:meth:`_replace` as a WATCH/MULTI transaction, for setups where
+        Lua is unavailable or unwanted. On Redis Cluster this needs
+        redis-py >= 6.1."""
+        # transaction=True is the default for a standalone client, but
+        # RedisCluster only allows WATCH on a transactional pipeline.
+        pipe = self.rdb.pipeline(transaction=True)
+        try:
+            for _ in range(self.replace_retries):
+                try:
+                    pipe.watch(self.key)
+                    if pipe.zscore(self.key, old_member) is None:
+                        return False
+                    pipe.multi()
+                    pipe.zrem(self.key, old_member)
+                    # Raw ZADD for the same reason as _zadd().
+                    pipe.execute_command('ZADD', self.key, score, new_member)
+                    pipe.execute()
+                    return True
+                except WatchError:
+                    # Another client wrote to the schedule key after WATCH;
+                    # check again whether old_member is still there.
+                    continue
+        finally:
+            pipe.reset()
+        warning("gave up rescheduling an entry after %d conflicting writes; "
+                "the next tick will retry", self.replace_retries)
+        return False
+
     def _remove_db(self):
         linfo("remove db now")
         self.rdb.delete(self.key)
@@ -155,8 +255,9 @@ class RedisScheduler(Scheduler):
             next_run_interval, new_task = self._calculate_next_run_time_with_init_policy(decode_task)
             next_run_time = self._when(new_task, next_run_interval)
 
-            self.rdb.zrem(self.key, entry)
-            self.rdb.zadd(self.key, {self.codec.encode(new_task): next_run_time})
+            if not self._replace(entry, self.codec.encode(new_task), next_run_time):
+                debug("task entry(%s) was removed or changed during init, "
+                      "not re-adding", decode_task.name)
     
     def merge_inplace(self, tasks):
         """Reconcile in-memory schedule config with what's persisted in Redis.
@@ -192,7 +293,7 @@ class RedisScheduler(Scheduler):
             next_run_time = self._when(e, next_run_interval)
             linfo("add task entry: %s, next_run_time:%s to db",
                   task_name, next_run_time)
-            self.rdb.zadd(self.key, {self.codec.encode(e): next_run_time})
+            self._zadd(self.codec.encode(e), next_run_time)
 
     def _calculate_next_run_time_with_init_policy(self, entry):
         if self.schedule_init_policy == INIT_POLICY_RESET:
@@ -233,18 +334,28 @@ class RedisScheduler(Scheduler):
         e = self.Entry(app=current_app, **kwargs)
         _, next_run_interval = e.is_due()
         next_run_time = self._when(e, next_run_interval)
-        self.rdb.zadd(self.key, {self.codec.encode(e): next_run_time})
+        self._zadd(self.codec.encode(e), next_run_time)
         return True
 
     def remove(self, task_key):
-        tasks = self.rdb.zrange(self.key, 0, MAXINT) or []
-        for idx, task in enumerate(tasks):
-            entry = self.codec.decode(task)
-            if entry.name == task_key:
-                self.rdb.zremrangebyrank(self.key, idx, idx)
+        # Delete by member, not by rank: tick() keeps rescheduling entries,
+        # so a rank we read may point at another task by the time we delete.
+        # If tick() rewrote this very entry in between, ZREM removes nothing;
+        # then read the schedule again.
+        for _ in range(self.remove_retries):
+            blob = self._find_blob(task_key)
+            if blob is None:
+                return False
+            if self.rdb.zrem(self.key, blob):
                 return True
-        else:
-            return False
+        warning("could not remove task %s: its entry kept changing", task_key)
+        return False
+
+    def _find_blob(self, task_key):
+        for blob in self.rdb.zrange(self.key, 0, MAXINT) or []:
+            if self.codec.decode(blob).name == task_key:
+                return blob
+        return None
 
     def list(self):
         return [self.codec.decode(entry) for entry in self.rdb.zrange(self.key, 0, MAXINT)]
@@ -274,6 +385,15 @@ class RedisScheduler(Scheduler):
             next_times.append(next_run_time)
             if is_due:
                 next_entry = self.reserve(entry)
+                # Claim this run by swapping in the rescheduled entry
+                # atomically, before sending. If remove() deleted the entry
+                # since we read it, the swap does nothing: don't send the
+                # task and don't write it back.
+                if not self._replace(task, self.codec.encode(next_entry),
+                                     self._when(next_entry, next_run_time) or 0):
+                    debug("task entry %s was removed or changed, not sending it",
+                          entry.name)
+                    continue
                 try:
                     linfo("add task entry: %s to publisher", entry.name)
                     result = self.apply_async(entry)
@@ -282,8 +402,6 @@ class RedisScheduler(Scheduler):
                           exc, traceback.format_stack(), exc_info=True)
                 else:
                     debug('%s sent. id->%s', entry.task, result)
-                self.rdb.zrem(self.key, task)
-                self.rdb.zadd(self.key, {self.codec.encode(next_entry): self._when(next_entry, next_run_time) or 0})
 
         next_task = self.rdb.zrangebyscore(self.key, 0, MAXINT, withscores=True, num=1, start=0)
         if not next_task:
