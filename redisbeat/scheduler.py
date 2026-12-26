@@ -14,6 +14,7 @@
 
 import sys
 import jsonpickle
+from calendar import timegm
 from time import mktime
 import traceback
 
@@ -41,6 +42,7 @@ from redisbeat.constants import (
     INIT_POLICY_RESET,
     INIT_POLICY_FAST_FORWARD,
     CONFIG_INIT_POLICY,
+    CONFIG_SCORE_CLOCK,
     BROKER_URL,
     BROKER_KEY,
     BROKER_TRANSPORT_OPTIONS,
@@ -127,6 +129,7 @@ class RedisScheduler(Scheduler):
         self.codec = Codec()
 
         self.key = app.conf.get(BROKER_KEY, default_broker_key)
+        self.clock_key = self.key + (b':clock' if isinstance(self.key, bytes) else ':clock')
         self.schedule_init_policy = app.conf.get(CONFIG_INIT_POLICY, INIT_POLICY_DEFAULT)
         if self.schedule_init_policy not in INIT_POLICIES:
             raise ValueError(
@@ -223,15 +226,47 @@ class RedisScheduler(Scheduler):
     def _remove_db(self):
         linfo("remove db now")
         self.rdb.delete(self.key)
+        self.rdb.delete(self.clock_key)
 
-    def _when(self, entry, next_run_time):
-        return mktime(entry.schedule.now().timetuple()) + (self.adjust(next_run_time) or 0)
+    def _uses_unix_time(self):
+        # In a cluster the marker may be in a different slot. Keep it out of
+        # the schedule's Lua script and WATCH transaction.
+        return self.rdb.get(self.clock_key) in (b'unix', 'unix')
+
+    def _seconds(self, value, unix, custom_clock=False):
+        if not unix:
+            return mktime(value.timetuple())
+        if value.utcoffset() is not None:
+            return timegm(value.utctimetuple())
+        # Celery 3.1's app.now() returns naive UTC when UTC is enabled.
+        # A custom naive nowfun such as datetime.now uses local time.
+        if not custom_clock and self.app.conf.get('CELERY_ENABLE_UTC', True):
+            return timegm(value.timetuple())
+        return mktime(value.timetuple())
+
+    def _when(self, entry, next_run_time, unix=None):
+        if unix is None:
+            unix = self._uses_unix_time()
+        custom_clock = getattr(entry.schedule, 'nowfun', None) is not None
+        return (self._seconds(entry.schedule.now(), unix, custom_clock)
+                + (self.adjust(next_run_time) or 0))
 
     def setup_schedule(self):
         debug("setup schedule, skip_init: %s", self.skip_init)
+        clock = self.app.conf.get(CONFIG_SCORE_CLOCK)
+        if clock not in (None, 'unix', 'local'):
+            raise ValueError("%s must be 'unix', 'local' or unset" % CONFIG_SCORE_CLOCK)
         if self.skip_init:
+            if clock is not None and (clock == 'unix') != self._uses_unix_time():
+                warning("Cannot switch %s to %s with skip_init=True", self.key, clock)
             return
-        
+
+        # Only normal initialization can rescore all existing entries.
+        if clock == 'unix':
+            self.rdb.set(self.clock_key, 'unix')
+        elif clock == 'local':
+            self.rdb.delete(self.clock_key)
+
         # if the tasks in config not exists in db, add it to db
         self.merge_inplace(self.app.conf['CELERYBEAT_SCHEDULE'])
 
@@ -241,11 +276,12 @@ class RedisScheduler(Scheduler):
         # linfo('Current schedule:\n' + '\n'.join(
             # str('task: ' + entry.task + '; each: ' + repr(entry.schedule))
             # for entry in entries))
+        unix = self._uses_unix_time()
         for entry in entries:
             decode_task = self.codec.decode(entry)
             linfo("checking task entry(%s): %s", decode_task.name, decode_task.schedule)
             next_run_interval, new_task = self._calculate_next_run_time_with_init_policy(decode_task)
-            next_run_time = self._when(new_task, next_run_interval)
+            next_run_time = self._when(new_task, next_run_interval, unix)
 
             if not self._replace(entry, self.codec.encode(new_task), next_run_time):
                 debug("task entry(%s) was removed or changed during init, "
@@ -273,6 +309,7 @@ class RedisScheduler(Scheduler):
             old_entries_dict[entry.name] = (entry, score, task_blob)
         debug("old_entries: %s", old_entries_dict)
 
+        unix = self._uses_unix_time()
         for task_name, task in tasks.items():
             e = self.Entry(**dict(task, name=task_name, app=self.app))
             if task_name in old_entries_dict:
@@ -282,7 +319,7 @@ class RedisScheduler(Scheduler):
                 # Drop the previous payload; schedule/args may have changed.
                 self.rdb.zrem(self.key, old_blob)
             _, next_run_interval = e.is_due()
-            next_run_time = self._when(e, next_run_interval)
+            next_run_time = self._when(e, next_run_interval, unix)
             linfo("add task entry: %s, next_run_time:%s to db",
                   task_name, next_run_time)
             self._zadd(self.codec.encode(e), next_run_time)
@@ -362,9 +399,10 @@ class RedisScheduler(Scheduler):
             return None
 
     def tick(self):
+        unix = self._uses_unix_time()
         tasks = self.rdb.zrangebyscore(
             self.key, 0,
-            self.adjust(mktime(self.app.now().timetuple()), drift=0.010),
+            self.adjust(self._seconds(self.app.now(), unix), drift=0.010),
             withscores=True,
         ) or []
 
@@ -382,7 +420,7 @@ class RedisScheduler(Scheduler):
                 # since we read it, the swap does nothing: don't send the
                 # task and don't write it back.
                 if not self._replace(task, self.codec.encode(next_entry),
-                                     self._when(next_entry, next_run_time) or 0):
+                                     self._when(next_entry, next_run_time, unix) or 0):
                     debug("task entry %s was removed or changed, not sending it",
                           entry.name)
                     continue

@@ -9,8 +9,7 @@ real Redis to make sure the serialized schedule has the score /
 """
 import os
 import time
-from datetime import datetime, timedelta
-from time import mktime
+from datetime import timedelta
 import unittest
 
 import jsonpickle
@@ -29,18 +28,6 @@ from redisbeat.constants import (
 redis_key = "celery:beat:order_tasks"
 min_redis_score = 0
 max_redis_score = 10000000000
-
-
-def _scheduler_now_epoch():
-    """Mirror ``RedisScheduler._when``'s clock anchor.
-
-    The scheduler stores scores via ``mktime(schedule.now().timetuple())``,
-    where ``schedule.now()`` is the (UTC) ``app.now()`` from Celery. Feeding a
-    UTC ``timetuple`` to ``mktime`` (which interprets it as local time) yields
-    a value offset from ``time.time()`` by the system TZ; the tests only care
-    about the relative position of the score, so we reproduce the same anchor.
-    """
-    return mktime(datetime.utcnow().timetuple())
 
 
 class TestSchedulerInitPolicy(unittest.TestCase):
@@ -109,7 +96,7 @@ class TestSchedulerInitPolicy(unittest.TestCase):
 
         time.sleep(2.2)
 
-        before_reinit = _scheduler_now_epoch()
+        before_reinit = time.mktime(app.now().timetuple())
         RedisScheduler(app=app)  # reinit
         entry, score = self._only_entry()
 
@@ -125,12 +112,11 @@ class TestSchedulerInitPolicy(unittest.TestCase):
         RedisScheduler(app=app)
         time.sleep(2.2)
 
-        before_reinit = _scheduler_now_epoch()
         RedisScheduler(app=app)  # reinit
         _entry, score = self._only_entry()
 
         # Score must be at-or-before "now-ish" so the next tick fires the task.
-        self.assertLessEqual(score, before_reinit + 0.5)
+        self.assertLessEqual(score, time.mktime(app.now().timetuple()) + 0.5)
 
     def test_fast_forward_init_policy_collapses_missed_runs(self):
         """FAST_FORWARD: missed runs are collapsed into a single immediate
@@ -143,14 +129,13 @@ class TestSchedulerInitPolicy(unittest.TestCase):
 
         time.sleep(2.2)
 
-        before_reinit = _scheduler_now_epoch()
         RedisScheduler(app=app)  # reinit
         entry, score = self._only_entry()
 
         # last_run_at advances to ~ (now - interval) so exactly one fire is due.
         self.assertGreater(entry.last_run_at, original_last_run)
         # Score is now-ish so the entry is immediately due once.
-        self.assertLessEqual(score, before_reinit + 0.5)
+        self.assertLessEqual(score, time.mktime(app.now().timetuple()) + 0.5)
 
     def test_unknown_init_policy_raises(self):
         app = self._build_app('NOT_A_REAL_POLICY')
