@@ -15,12 +15,19 @@ And you can add scheduler task dynamically when you need to add scheduled task.
 
 # Upgrade notes — READ BEFORE UPGRADING
 
-**Schedule scores and time zones.** Redis scores now use Unix time, independent of
-the beat host's time zone. Stop older beat instances and processes using older versions of
-`RedisScheduler.add()` before upgrading writers that share a schedule key. Normal startup recalculates scores for both static
-and dynamic entries using the configured initialization policy. If a beat process uses
-`skip_init=True`, run normal initialization once before resuming that mode
-so entries scored using the old host clock are refreshed.
+**Schedule scores and time zones.** Upgrading keeps the existing host-local
+scores. To use Unix time, first upgrade every beat instance and every process
+that calls `RedisScheduler.add()` for the same schedule key. Older writers
+ignore the clock marker.
+
+Then start beat with `CELERY_REDIS_SCHEDULER_SCORE_CLOCK = 'unix'`. Beat sets
+`<schedule key>:clock` and rescores all entries. Calls to `add()` always
+follow the marker, so only beat needs the setting. A beat with the setting
+unset or with `skip_init=True` follows the marker without changing it.
+
+Before downgrading, start beat once with `'local'` to clear the marker and
+rescore the schedule. If you delete the marker manually, restart beat with
+normal initialization so it recalculates the scores before processing tasks.
 
 > **redisbeat persists each schedule entry as a `jsonpickle`-serialized `celery.beat.ScheduleEntry` blob.** When the underlying `jsonpickle`, Python, or Celery version changes, the new code may fail to decode blobs written by the old version. The decode loop in `merge_inplace` has no graceful fallback today, so a single undecodable blob can prevent beat from starting.
 

@@ -96,7 +96,7 @@ class TestSchedulerInitPolicy(unittest.TestCase):
 
         time.sleep(2.2)
 
-        before_reinit = int(time.time())
+        before_reinit = time.mktime(app.now().timetuple())
         RedisScheduler(app=app)  # reinit
         entry, score = self._only_entry()
 
@@ -112,12 +112,11 @@ class TestSchedulerInitPolicy(unittest.TestCase):
         RedisScheduler(app=app)
         time.sleep(2.2)
 
-        before_reinit = int(time.time())
         RedisScheduler(app=app)  # reinit
         _entry, score = self._only_entry()
 
         # Score must be at-or-before "now-ish" so the next tick fires the task.
-        self.assertLessEqual(score, time.time() + 0.5)
+        self.assertLessEqual(score, time.mktime(app.now().timetuple()) + 0.5)
 
     def test_fast_forward_init_policy_collapses_missed_runs(self):
         """FAST_FORWARD: missed runs are collapsed into a single immediate
@@ -130,14 +129,13 @@ class TestSchedulerInitPolicy(unittest.TestCase):
 
         time.sleep(2.2)
 
-        before_reinit = int(time.time())
         RedisScheduler(app=app)  # reinit
         entry, score = self._only_entry()
 
         # last_run_at advances to ~ (now - interval) so exactly one fire is due.
         self.assertGreater(entry.last_run_at, original_last_run)
         # Score is now-ish so the entry is immediately due once.
-        self.assertLessEqual(score, time.time() + 0.5)
+        self.assertLessEqual(score, time.mktime(app.now().timetuple()) + 0.5)
 
     def test_unknown_init_policy_raises(self):
         app = self._build_app('NOT_A_REAL_POLICY')
